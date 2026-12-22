@@ -29,39 +29,70 @@ def next_page_url(url, page):
 
 
 def parse_listing(html, base_url):
+    """Parse movie cards, keeping the full card (including badges) when a link is found."""
     soup = BeautifulSoup(html, "html.parser")
-    cards = soup.select(".movie-list .item, .movie-list .movie, .grid .item, .movie-list .item a")
+    cards = soup.select(
+        ".movie-list > .item, .movie-list .item, .movie-list .movie, "
+        ".grid .item, .movie-list .item a"
+    )
     if not cards:
-        cards = soup.select("a[href*='/v/']")
+        # Fallback links must be promoted to their containing movie card;
+        # reading the anchor alone often misses the badge text beside it.
+        cards = []
+        for link in soup.select("a[href*='/v/']"):
+            card = link.find_parent(class_="item") or link.parent
+            if card and card not in cards:
+                cards.append(card)
+
     found = []
     seen = set()
     for card in cards:
-        link = card if card.name == "a" and "/v/" in (card.get("href") or "") else card.select_one("a[href*='/v/']")
+        if card.name == "a" and "/v/" in (card.get("href") or ""):
+            link = card
+            full_card = card.find_parent(class_="item") or card.parent
+        else:
+            full_card = card
+            link = card.select_one("a[href*='/v/']")
         if not link:
             continue
+
         href = urljoin(base_url, link.get("href", ""))
         if "/v/" not in href or href in seen:
             continue
         seen.add(href)
-        text = card.get_text(" ", strip=True)
-        if not text:
-            text = link.get_text(" ", strip=True)
-        tags = [tag for tag in TARGET_TAGS if tag in text]
+
+        # Search both rendered text and markup attributes (some badge labels
+        # are exposed through title/aria-label rather than visible text).
+        card_text = full_card.get_text(" ", strip=True) if full_card else ""
+        markup_text = str(full_card) if full_card else ""
+        searchable = card_text + " " + markup_text
+        tags = []
+        for tag in TARGET_TAGS:
+            traditional = tag.replace("种", "種")
+            if tag in searchable or traditional in searchable:
+                tags.append(tag)
         if not tags:
             continue
-        title_node = card.select_one(".video-title, .title, strong") or link
-        title = title_node.get_text(" ", strip=True) or link.get("title", "").strip() or "（标题暂缺）"
-        code_node = card.select_one(".uid, .video-code, .video-title, .title")
+
+        title_node = (full_card.select_one(".video-title, .title, strong")
+                      if full_card else None) or link
+        title = (title_node.get_text(" ", strip=True)
+                 or link.get("title", "").strip() or "（标题暂缺）")
+        code_node = (full_card.select_one(".uid, .video-code, .video-title, .title")
+                     if full_card else None)
         code = code_node.get_text(" ", strip=True) if code_node else ""
-        img = card.select_one("img")
+        img = full_card.select_one("img") if full_card else None
         cover = ""
         if img:
-            cover = img.get("data-src") or img.get("data-original") or img.get("src") or ""
+            cover = (img.get("data-src") or img.get("data-original")
+                     or img.get("src") or "")
             if cover.startswith("data:"):
                 cover = img.get("data-src") or img.get("data-original") or ""
             cover = urljoin(base_url, cover)
-        found.append({"title": title, "code": code, "url": href, "cover": cover, "tag": "、".join(tags),
-                      "date": "", "actors": ""})
+        found.append({
+            "title": title, "code": code, "url": href, "cover": cover,
+            "tag": "、".join(tags), "date": "", "actors": ""
+        })
     return found
 
 
