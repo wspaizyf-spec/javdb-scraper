@@ -23,12 +23,12 @@ jobs:
       - name: Install dependencies
         run: python -m pip install --upgrade pip && pip install -r requirements.txt
 
-      - name: Build executable
-        run: pyinstaller --onefile --name JavDB-Scraper scraper.py
+      - name: Build windowed desktop application
+        run: pyinstaller --clean --onefile --windowed --name JavDB-Scraper scraper.py
 
       - name: Upload EXE artifact
         uses: actions/upload-artifact@v4
         with:
-          name: JavDB-Scraper-Windows
+          name: JavDB-Scraper-Windows-GUI
           path: dist/JavDB-Scraper.exe
           if-no-files-found: error
