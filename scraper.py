@@ -199,21 +199,39 @@ class App:
         session.headers.update(HEADERS)
         found = []
         seen = set()
+        seen_page_signatures = set()
         try:
-            for page in range(1, 101):
+            # A page without target tags is not necessarily the end:
+            # 今日首种/昨日首种 entries may appear on later pages.
+            # Stop only when the listing is empty or the site repeats a page.
+            max_pages = 500
+            for page in range(1, max_pages + 1):
                 if self.stop_event.is_set():
                     break
                 url = START_URL if page == 1 else next_page_url(START_URL, page)
                 response = session.get(url, timeout=TIMEOUT)
                 response.raise_for_status()
+                page_soup = BeautifulSoup(response.text, "html.parser")
+                page_links = [
+                    urljoin(url, a.get("href", ""))
+                    for a in page_soup.select("a[href*='/v/']")
+                    if a.get("href")
+                ]
+                page_links = list(dict.fromkeys(link for link in page_links if "/v/" in link))
+                if not page_links:
+                    self.events.put(("status", f"第 {page} 页没有项目，已到达列表末尾。"))
+                    break
+                signature = tuple(page_links)
+                if signature in seen_page_signatures:
+                    self.events.put(("status", f"第 {page} 页与之前页面重复，已确认到达列表末尾。"))
+                    break
+                seen_page_signatures.add(signature)
                 batch = parse_listing(response.text, url)
                 fresh = []
                 for item in batch:
                     if item["url"] not in seen:
                         seen.add(item["url"])
                         fresh.append(item)
-                if not fresh and page > 1:
-                    break
                 for item in fresh:
                     detail_fields(session, item)
                     cover_data = None
