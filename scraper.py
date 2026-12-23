@@ -200,10 +200,13 @@ class App:
         found = []
         seen = set()
         seen_page_signatures = set()
+        seen_yesterday_new = False
+        marker_free_pages_after_boundary = 0
         try:
-            # A page without target tags is not necessarily the end:
-            # 今日首种/昨日首种 entries may appear on later pages.
-            # Stop only when the listing is empty or the site repeats a page.
+            # 今日首种/昨日首种 are collected only up to the 昨日新种 boundary.
+            # Pages before the first boundary marker are always scanned, even if
+            # they contain no target entries. After the marker has appeared,
+            # stop only when a later page no longer contains that marker.
             max_pages = 500
             for page in range(1, max_pages + 1):
                 if self.stop_event.is_set():
@@ -226,6 +229,8 @@ class App:
                     self.events.put(("status", f"第 {page} 页与之前页面重复，已确认到达列表末尾。"))
                     break
                 seen_page_signatures.add(signature)
+                page_text = page_soup.get_text(" ", strip=True) + " " + str(page_soup)
+                has_yesterday_new = ("昨日新种" in page_text or "昨日新種" in page_text)
                 batch = parse_listing(response.text, url)
                 fresh = []
                 for item in batch:
@@ -245,6 +250,13 @@ class App:
                     item["cover_data"] = cover_data
                     found.append(item)
                     self.events.put(("item", item.copy()))
+                if has_yesterday_new:
+                    seen_yesterday_new = True
+                    marker_free_pages_after_boundary = 0
+                elif seen_yesterday_new:
+                    marker_free_pages_after_boundary += 1
+                    self.events.put(("status", f"第 {page} 页已没有「昨日新种」标记，确认结束范围后停止。"))
+                    break
                 self.events.put(("status", f"已扫描第 {page} 页，找到 {len(found)} 个符合标签的项目……"))
                 time.sleep(0.7)
             self.events.put(("done", f"采集完成，共显示 {len(found)} 个项目。"))
