@@ -270,9 +270,18 @@ class App:
                    command=lambda data=item: self.open_detail(data)).pack(side="left", padx=(0, 6))
         ttk.Button(actions, text="打开网页",
                    command=lambda u=item["url"]: webbrowser.open(u)).pack(side="left")
-        for widget in (card, cover_label, info):
-            widget.configure(cursor="hand2")
-            widget.bind("<Button-1>", lambda e, data=item: self.open_detail(data))
+        self.bind_card_click(card, item)
+
+    def bind_card_click(self, widget, item):
+        # Bind every visible part of the card, not just its empty frame areas.
+        if not isinstance(widget, (ttk.Button, tk.Button)):
+            try:
+                widget.configure(cursor="hand2")
+                widget.bind("<Button-1>", lambda e, data=item: self.open_detail(data))
+            except tk.TclError:
+                pass
+        for child in widget.winfo_children():
+            self.bind_card_click(child, item)
 
     def safe_folder_name(self, item):
         raw = item.get("code") or item.get("title") or item.get("url", "movie")
