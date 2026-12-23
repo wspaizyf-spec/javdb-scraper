@@ -5,6 +5,8 @@ import queue
 import threading
 import time
 import webbrowser
+import re
+from pathlib import Path
 from urllib.parse import urljoin, urlparse, parse_qsl, urlencode, urlunparse
 
 import requests
@@ -117,6 +119,21 @@ def detail_fields(session, item):
         if not item["actors"]:
             nodes = soup.select(".movie-panel-info .actor a, .actors a, a[href*='/actors/']")
             item["actors"] = "、".join(dict.fromkeys(n.get_text(" ", strip=True) for n in nodes if n.get_text(strip=True)))
+
+        # Full-size stills are linked from the detail page preview gallery.
+        preview_urls = []
+        for tile in soup.select(".preview-images a.tile-item, .tile-images.preview-images a.tile-item"):
+            candidates = [tile.get("href"), tile.get("data-src"), tile.get("data-original")]
+            img = tile.select_one("img")
+            if img:
+                candidates.extend([img.get("data-src"), img.get("data-original"), img.get("src")])
+            for candidate in candidates:
+                if candidate and not candidate.startswith("data:"):
+                    absolute = urljoin(item["url"], candidate)
+                    if absolute not in preview_urls:
+                        preview_urls.append(absolute)
+                    break
+        item["preview_urls"] = preview_urls
     except requests.RequestException:
         pass
     return item
@@ -131,6 +148,11 @@ class App:
         self.events = queue.Queue()
         self.items = {}
         self.photos = []
+        self.detail_windows = {}
+        self.detail_gallery = {}
+        self.detail_photo_refs = {}
+        self.preview_cache = {}
+        self.preview_counts = {}
         self.running = False
         self.stop_event = threading.Event()
         self._build()
@@ -145,7 +167,7 @@ class App:
         self.refresh_btn.pack(side="right")
         self.status = tk.StringVar(value="软件已启动，准备自动采集……")
         ttk.Label(self.root, textvariable=self.status, padding=(16, 2)).pack(anchor="w")
-        ttk.Label(self.root, text="采集目标：今日首种、昨日首种  |  自动翻页、自动去重  |  双击项目打开详情页",
+        ttk.Label(self.root, text="采集目标：今日首种、昨日首种  |  自动翻页、自动去重  |  点击项目查看大图与预览图",
                   foreground="#555", padding=(16, 4)).pack(anchor="w")
         outer = ttk.Frame(self.root)
         outer.pack(fill="both", expand=True, padx=12, pady=10)
@@ -221,12 +243,12 @@ class App:
         self.items[item["url"]] = item
         card = ttk.Frame(self.list_frame, padding=9, relief="ridge")
         card.pack(fill="x", pady=5, padx=4)
-        cover_label = ttk.Label(card, text="暂无封面", width=15, anchor="center")
-        cover_label.pack(side="left", padx=(0, 12))
+        cover_label = ttk.Label(card, text="暂无封面", width=18, anchor="center", cursor="hand2")
+        cover_label.pack(side="left", padx=(0, 14))
         if item.get("cover_data"):
             try:
                 im = Image.open(io.BytesIO(item["cover_data"]))
-                im.thumbnail((105, 130))
+                im.thumbnail((150, 190))
                 photo = ImageTk.PhotoImage(im.copy())
                 self.photos.append(photo)
                 cover_label.configure(image=photo, text="")
@@ -242,9 +264,163 @@ class App:
                   foreground="#555").pack(anchor="w")
         ttk.Label(info, text=f"演员：{item['actors'] or '详情页未识别'}",
                   foreground="#555", wraplength=760).pack(anchor="w")
-        ttk.Button(info, text="打开详情页", command=lambda u=item["url"]: webbrowser.open(u)).pack(anchor="e", pady=(5, 0))
+        actions = ttk.Frame(info)
+        actions.pack(anchor="e", pady=(6, 0))
+        ttk.Button(actions, text="查看大图与预览图",
+                   command=lambda data=item: self.open_detail(data)).pack(side="left", padx=(0, 6))
+        ttk.Button(actions, text="打开网页",
+                   command=lambda u=item["url"]: webbrowser.open(u)).pack(side="left")
         for widget in (card, cover_label, info):
-            widget.bind("<Double-Button-1>", lambda e, u=item["url"]: webbrowser.open(u))
+            widget.configure(cursor="hand2")
+            widget.bind("<Button-1>", lambda e, data=item: self.open_detail(data))
+
+    def safe_folder_name(self, item):
+        raw = item.get("code") or item.get("title") or item.get("url", "movie")
+        cleaned = re.sub(r'[<>:"/\\|?*]+', "_", raw).strip(" ._")
+        return (cleaned or "movie")[:80]
+
+    def open_detail(self, item):
+        url = item["url"]
+        existing = self.detail_windows.get(url)
+        if existing and existing.winfo_exists():
+            existing.lift()
+            existing.focus_force()
+            return
+        win = tk.Toplevel(self.root)
+        win.title(item.get("code") or item.get("title") or "项目详情")
+        win.geometry("1080x820")
+        win.minsize(760, 560)
+        self.detail_windows[url] = win
+        win.protocol("WM_DELETE_WINDOW", lambda u=url, w=win: self.close_detail(u, w))
+
+        header = ttk.Frame(win, padding=12)
+        header.pack(fill="x")
+        ttk.Label(header, text=item.get("code") or "番号暂缺",
+                  font=("Microsoft YaHei UI", 16, "bold")).pack(anchor="w")
+        ttk.Label(header, text=item.get("title") or "标题暂缺",
+                  font=("Microsoft YaHei UI", 11), wraplength=1000).pack(anchor="w", pady=(4, 2))
+        ttk.Label(header, text=f"标签：{item.get('tag', '')}    发行日期：{item.get('date') or '暂缺'}    演员：{item.get('actors') or '暂缺'}",
+                  wraplength=1000, foreground="#555").pack(anchor="w")
+        ttk.Button(header, text="在浏览器中打开原网页",
+                   command=lambda u=url: webbrowser.open(u)).pack(anchor="e", pady=(6, 0))
+
+        body = ttk.Frame(win, padding=(12, 0, 12, 12))
+        body.pack(fill="both", expand=True)
+        cover_box = ttk.LabelFrame(body, text="封面大图", padding=8)
+        cover_box.pack(fill="x", pady=(0, 10))
+        cover_label = ttk.Label(cover_box, text="封面加载中……", anchor="center")
+        cover_label.pack(fill="x")
+        self.detail_photo_refs[url] = []
+        if item.get("cover_data"):
+            self.set_detail_image(cover_label, item["cover_data"], (430, 540), url)
+
+        gallery_box = ttk.LabelFrame(body, text="预览图（从项目详情页提取）", padding=8)
+        gallery_box.pack(fill="both", expand=True)
+        gallery_canvas = tk.Canvas(gallery_box, highlightthickness=0)
+        gallery_scroll = ttk.Scrollbar(gallery_box, orient="vertical", command=gallery_canvas.yview)
+        gallery_inner = ttk.Frame(gallery_canvas)
+        gallery_inner.bind("<Configure>", lambda e: gallery_canvas.configure(scrollregion=gallery_canvas.bbox("all")))
+        gallery_canvas.create_window((0, 0), window=gallery_inner, anchor="nw")
+        gallery_canvas.configure(yscrollcommand=gallery_scroll.set)
+        gallery_canvas.pack(side="left", fill="both", expand=True)
+        gallery_scroll.pack(side="right", fill="y")
+        self.detail_gallery[url] = gallery_inner
+        self.preview_counts[url] = 0
+        ttk.Label(gallery_inner, text="正在读取并下载详情页预览图……",
+                  foreground="#666").grid(row=0, column=0, sticky="w", padx=8, pady=8)
+        threading.Thread(target=self.download_previews, args=(item.copy(),), daemon=True).start()
+
+    def close_detail(self, url, win):
+        self.detail_windows.pop(url, None)
+        self.detail_gallery.pop(url, None)
+        self.detail_photo_refs.pop(url, None)
+        self.preview_counts.pop(url, None)
+        win.destroy()
+
+    def set_detail_image(self, label, data, size, key):
+        try:
+            im = Image.open(io.BytesIO(data)).convert("RGB")
+            im.thumbnail(size)
+            photo = ImageTk.PhotoImage(im.copy())
+            self.detail_photo_refs.setdefault(key, []).append(photo)
+            label.configure(image=photo, text="")
+            label.bind("<Button-1>", lambda e, raw=data: self.show_full_image(raw))
+        except Exception:
+            label.configure(text="图片无法显示")
+
+    def show_full_image(self, data):
+        win = tk.Toplevel(self.root)
+        win.title("图片预览")
+        win.geometry("1000x800")
+        holder = ttk.Label(win, text="")
+        holder.pack(fill="both", expand=True, padx=10, pady=10)
+        self.set_detail_image(holder, data, (940, 730), "full-" + str(id(win)))
+
+    def download_previews(self, item):
+        urls = item.get("preview_urls") or []
+        movie_dir = Path.home() / "Pictures" / "JavDB-Scraper" / self.safe_folder_name(item)
+        try:
+            movie_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            movie_dir = Path.home() / "JavDB-Scraper" / self.safe_folder_name(item)
+            movie_dir.mkdir(parents=True, exist_ok=True)
+        session = requests.Session()
+        session.headers.update(HEADERS)
+        if item.get("cover_data"):
+            try:
+                ext = Path(urlparse(item.get("cover", "")).path).suffix or ".jpg"
+                (movie_dir / ("cover" + ext)).write_bytes(item["cover_data"])
+            except OSError:
+                pass
+        count = 0
+        for index, image_url in enumerate(urls[:60], start=1):
+            if image_url in self.preview_cache:
+                data = self.preview_cache[image_url]
+            else:
+                try:
+                    response = session.get(image_url, timeout=25)
+                    response.raise_for_status()
+                    data = response.content
+                    if not data:
+                        continue
+                    self.preview_cache[image_url] = data
+                except requests.RequestException:
+                    continue
+            try:
+                ext = Path(urlparse(image_url).path).suffix.lower()
+                if ext not in (".jpg", ".jpeg", ".png", ".webp", ".gif"):
+                    ext = ".jpg"
+                (movie_dir / f"preview_{index:02d}{ext}").write_bytes(data)
+            except OSError:
+                pass
+            count += 1
+            self.events.put(("preview_image", (item["url"], data)))
+            time.sleep(0.12)
+        self.events.put(("preview_done", (item["url"], count, str(movie_dir))))
+
+    def add_preview_thumbnail(self, url, data):
+        inner = self.detail_gallery.get(url)
+        win = self.detail_windows.get(url)
+        if inner is None or win is None or not win.winfo_exists():
+            return
+        index = self.preview_counts.get(url, 0) + 1
+        self.preview_counts[url] = index
+        if index == 1:
+            for child in inner.winfo_children():
+                child.destroy()
+        try:
+            im = Image.open(io.BytesIO(data)).convert("RGB")
+            im.thumbnail((170, 130))
+            photo = ImageTk.PhotoImage(im.copy())
+            self.detail_photo_refs.setdefault(url, []).append(photo)
+            cell = ttk.Frame(inner, padding=5, relief="ridge")
+            cell.grid(row=(index - 1) // 5, column=(index - 1) % 5, padx=4, pady=4, sticky="n")
+            thumb = ttk.Label(cell, image=photo, cursor="hand2")
+            thumb.pack()
+            thumb.bind("<Button-1>", lambda e, raw=data: self.show_full_image(raw))
+            ttk.Label(cell, text=f"预览图 {index}", foreground="#555").pack()
+        except Exception:
+            pass
 
     def process_events(self):
         try:
@@ -259,6 +435,19 @@ class App:
                 elif kind == "error":
                     self.status.set(payload)
                     messagebox.showwarning("采集提示", payload)
+                elif kind == "preview_image":
+                    movie_url, data = payload
+                    self.add_preview_thumbnail(movie_url, data)
+                elif kind == "preview_done":
+                    movie_url, count, folder = payload
+                    inner = self.detail_gallery.get(movie_url)
+                    win = self.detail_windows.get(movie_url)
+                    if inner is not None and win is not None and win.winfo_exists() and count == 0:
+                        for child in inner.winfo_children():
+                            child.destroy()
+                        ttk.Label(inner, text="详情页没有找到预览图，或图片暂时无法下载。",
+                                  foreground="#777").grid(row=0, column=0, sticky="w", padx=8, pady=8)
+                    self.status.set(f"预览图下载完成：{count} 张；保存位置：{folder}")
                 elif kind == "finished":
                     self.running = False
                     self.refresh_btn.configure(state="normal")
