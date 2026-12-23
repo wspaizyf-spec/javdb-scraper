@@ -38,8 +38,6 @@ def parse_listing(html, base_url):
         ".grid .item, .movie-list .item a"
     )
     if not cards:
-        # Fallback links must be promoted to their containing movie card;
-        # reading the anchor alone often misses the badge text beside it.
         cards = []
         for link in soup.select("a[href*='/v/']"):
             card = link.find_parent(class_="item") or link.parent
@@ -63,8 +61,6 @@ def parse_listing(html, base_url):
             continue
         seen.add(href)
 
-        # Search both rendered text and markup attributes (some badge labels
-        # are exposed through title/aria-label rather than visible text).
         card_text = full_card.get_text(" ", strip=True) if full_card else ""
         markup_text = str(full_card) if full_card else ""
         searchable = card_text + " " + markup_text
@@ -120,7 +116,6 @@ def detail_fields(session, item):
             nodes = soup.select(".movie-panel-info .actor a, .actors a, a[href*='/actors/']")
             item["actors"] = "、".join(dict.fromkeys(n.get_text(" ", strip=True) for n in nodes if n.get_text(strip=True)))
 
-        # Full-size stills are linked from the detail page preview gallery.
         preview_urls = []
         for tile in soup.select(".preview-images a.tile-item, .tile-images.preview-images a.tile-item"):
             candidates = [tile.get("href"), tile.get("data-src"), tile.get("data-original")]
@@ -157,7 +152,7 @@ class App:
         self.stop_event = threading.Event()
         self._build()
         self.root.after(150, self.process_events)
-        self.root.after(500, self.refresh)  # 启动后自动采集
+        self.root.after(500, self.refresh)
 
     def _build(self):
         top = ttk.Frame(self.root, padding=(14, 12))
@@ -200,15 +195,8 @@ class App:
         found = []
         seen = set()
         seen_page_signatures = set()
-        seen_yesterday_new = False
-        marker_free_pages_after_boundary = 0
         try:
-            # 今日首种/昨日首种 are collected only up to the 昨日新种 boundary.
-            # Pages before the first boundary marker are always scanned, even if
-            # they contain no target entries. After the marker has appeared,
-            # stop only when a later page no longer contains that marker.
-            max_pages = 500
-            for page in range(1, max_pages + 1):
+            for page in range(1, 501):
                 if self.stop_event.is_set():
                     break
                 url = START_URL if page == 1 else next_page_url(START_URL, page)
@@ -222,13 +210,14 @@ class App:
                 ]
                 page_links = list(dict.fromkeys(link for link in page_links if "/v/" in link))
                 if not page_links:
-                    self.events.put(("status", f"第 {page} 页没有项目，已到达列表末尾。"))
+                    self.events.put(("status", f"第 {page} 页没有项目，立即停止扫描。"))
                     break
                 signature = tuple(page_links)
                 if signature in seen_page_signatures:
-                    self.events.put(("status", f"第 {page} 页与之前页面重复，已确认到达列表末尾。"))
+                    self.events.put(("status", f"第 {page} 页与之前页面重复，立即停止扫描。"))
                     break
                 seen_page_signatures.add(signature)
+
                 page_text = page_soup.get_text(" ", strip=True) + " " + str(page_soup)
                 has_yesterday_new = ("昨日新种" in page_text or "昨日新種" in page_text)
                 batch = parse_listing(response.text, url)
@@ -237,6 +226,13 @@ class App:
                     if item["url"] not in seen:
                         seen.add(item["url"])
                         fresh.append(item)
+
+                # 只有本页出现「昨日新种」或目标标签时才继续下一页；
+                # 两者都没有，说明已经越过目标范围，立即停止，不再多扫。
+                if not has_yesterday_new and not fresh:
+                    self.events.put(("status", f"第 {page} 页既没有「昨日新种」，也没有「今日首种/昨日首种」，已立即停止扫描。"))
+                    break
+
                 for item in fresh:
                     detail_fields(session, item)
                     cover_data = None
@@ -250,13 +246,6 @@ class App:
                     item["cover_data"] = cover_data
                     found.append(item)
                     self.events.put(("item", item.copy()))
-                if has_yesterday_new:
-                    seen_yesterday_new = True
-                    marker_free_pages_after_boundary = 0
-                elif seen_yesterday_new:
-                    marker_free_pages_after_boundary += 1
-                    self.events.put(("status", f"第 {page} 页已没有「昨日新种」标记，确认结束范围后停止。"))
-                    break
                 self.events.put(("status", f"已扫描第 {page} 页，找到 {len(found)} 个符合标签的项目……"))
                 time.sleep(0.7)
             self.events.put(("done", f"采集完成，共显示 {len(found)} 个项目。"))
@@ -303,7 +292,6 @@ class App:
         self.bind_card_click(card, item)
 
     def bind_card_click(self, widget, item):
-        # Bind every visible part of the card, not just its empty frame areas.
         if not isinstance(widget, (ttk.Button, tk.Button)):
             try:
                 widget.configure(cursor="hand2")
@@ -487,9 +475,6 @@ class App:
                         ttk.Label(inner, text="详情页没有找到预览图，或图片暂时无法下载。",
                                   foreground="#777").grid(row=0, column=0, sticky="w", padx=8, pady=8)
                     self.status.set(f"预览图下载完成：{count} 张；保存位置：{folder}")
-                elif kind == "finished":
-                    self.running = False
-                    self.refresh_btn.configure(state="normal")
         except queue.Empty:
             pass
         self.root.after(150, self.process_events)
